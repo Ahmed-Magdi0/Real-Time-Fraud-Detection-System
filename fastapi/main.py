@@ -1,0 +1,214 @@
+"""
+System 1 — Scoring Path  (FastAPI + Redis + Kafka)
+Total latency target: ~5–15 ms per transaction
+"""
+
+import os
+import json
+import uuid
+import time
+import logging
+from datetime import datetime
+
+import redis
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from kafka import KafkaProducer
+from kafka.errors import KafkaError
+
+# ─── Logging ──────────────────────────────────────────────────────────────────
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger(__name__)
+
+# ─── Config ───────────────────────────────────────────────────────────────────
+KAFKA_BROKER  = os.getenv("KAFKA_BROKER",  "localhost:9092")
+REDIS_HOST    = os.getenv("REDIS_HOST",    "localhost")
+REDIS_PORT    = int(os.getenv("REDIS_PORT", 6379))
+KAFKA_TOPIC   = "transactions"
+
+# ─── Clients ──────────────────────────────────────────────────────────────────
+redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+
+def get_kafka_producer() -> KafkaProducer:
+    return KafkaProducer(
+        bootstrap_servers=KAFKA_BROKER,
+        value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+        acks="all",           # durable write – wait for leader ack
+        retries=3,
+        request_timeout_ms=5_000,
+    )
+
+producer: KafkaProducer | None = None
+
+def ensure_producer():
+    global producer
+    if producer is None:
+        try:
+            producer = get_kafka_producer()
+            log.info("Kafka producer connected to %s", KAFKA_BROKER)
+        except KafkaError as exc:
+            log.warning("Kafka not ready yet: %s", exc)
+    return producer
+
+# ─── App ──────────────────────────────────────────────────────────────────────
+app = FastAPI(
+    title="Fraud Detection API",
+    description="Real-time transaction scoring — System 1 (FastAPI + Redis + Kafka)",
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ─── Schemas ──────────────────────────────────────────────────────────────────
+class Transaction(BaseModel):
+    user_id:     str   = Field(..., example="user_42")
+    amount:      float = Field(..., gt=0, example=250.0)
+    currency:    str   = Field("USD", example="USD")
+    country:     str   = Field(..., example="EG")
+    merchant_id: str   = Field(..., example="merchant_007")
+    card_type:   str   = Field("credit", example="credit")
+
+class ScoreResponse(BaseModel):
+    transaction_id: str
+    user_id:        str
+    score:          int
+    decision:       str          # APPROVE | REVIEW | REJECT
+    flags:          list[str]
+    latency_ms:     float
+    timestamp:      str
+
+# ─── Rules Engine ─────────────────────────────────────────────────────────────
+HIGH_RISK_COUNTRIES = {"NG", "RU", "KP", "IR"}
+MAX_VELOCITY_5MIN   = 5_000.0   # USD
+MAX_TX_COUNT_1HR    = 20
+
+def score_transaction(tx: Transaction, features: dict) -> tuple[int, list[str]]:
+    """
+    Additive rules engine.
+    Returns (score 0-100, list_of_triggered_flags).
+    """
+    score = 0
+    flags: list[str] = []
+
+    # ── Rule 1: high-risk country ──────────────────────────────────────────
+    if tx.country.upper() in HIGH_RISK_COUNTRIES:
+        score += 30
+        flags.append(f"HIGH_RISK_COUNTRY:{tx.country}")
+
+    # ── Rule 2: country mismatch vs last seen ──────────────────────────────
+    last_country = features.get("last_country", "")
+    if last_country and last_country != tx.country:
+        score += 20
+        flags.append(f"COUNTRY_MISMATCH:{last_country}->{tx.country}")
+
+    # ── Rule 3: velocity — 5-min spend ────────────────────────────────────
+    v5 = float(features.get("velocity_5min", 0))
+    if v5 + tx.amount > MAX_VELOCITY_5MIN:
+        score += 25
+        flags.append(f"VELOCITY_5MIN:{v5 + tx.amount:.0f}>{MAX_VELOCITY_5MIN}")
+
+    # ── Rule 4: transaction count in last hour ─────────────────────────────
+    tx_count = int(features.get("tx_count", 0))
+    if tx_count >= MAX_TX_COUNT_1HR:
+        score += 15
+        flags.append(f"TX_COUNT_1HR:{tx_count}>={MAX_TX_COUNT_1HR}")
+
+    # ── Rule 5: large amount vs personal average ───────────────────────────
+    avg_amount = float(features.get("avg_amount", 0))
+    if avg_amount > 0 and tx.amount > avg_amount * 5:
+        score += 10
+        flags.append(f"AMOUNT_SPIKE:{tx.amount:.0f}>{avg_amount * 5:.0f}")
+
+    return min(score, 100), flags
+
+
+def decide(score: int) -> str:
+    if score >= 70:
+        return "REJECT"
+    if score >= 40:
+        return "REVIEW"
+    return "APPROVE"
+
+# ─── Endpoints ────────────────────────────────────────────────────────────────
+@app.post("/score", response_model=ScoreResponse)
+def score(tx: Transaction):
+    t0 = time.perf_counter()
+
+    tx_id = str(uuid.uuid4())
+    ts    = datetime.utcnow().isoformat() + "Z"
+
+    # ── Step 1: publish to Kafka (durable record / audit log) ─────────────
+    payload = {**tx.model_dump(), "transaction_id": tx_id, "timestamp": ts}
+    p = ensure_producer()
+    if p:
+        try:
+            p.send(KAFKA_TOPIC, value=payload)
+        except KafkaError as exc:
+            log.warning("Kafka send failed: %s", exc)
+    else:
+        log.warning("Kafka unavailable — skipping durable write for %s", tx_id)
+
+    # ── Step 2: read pre-computed features from Redis (1-2 ms) ────────────
+    feature_key = f"features:{tx.user_id}"
+    try:
+        features = redis_client.hgetall(feature_key)
+    except Exception as exc:
+        log.warning("Redis read failed: %s", exc)
+        features = {}
+
+    # ── Step 3: rules engine ──────────────────────────────────────────────
+    score_val, flags = score_transaction(tx, features)
+    decision         = decide(score_val)
+
+    latency = round((time.perf_counter() - t0) * 1000, 2)
+    log.info("tx=%s user=%s score=%d decision=%s latency=%.2fms",
+             tx_id, tx.user_id, score_val, decision, latency)
+
+    return ScoreResponse(
+        transaction_id=tx_id,
+        user_id=tx.user_id,
+        score=score_val,
+        decision=decision,
+        flags=flags,
+        latency_ms=latency,
+        timestamp=ts,
+    )
+
+
+@app.get("/features/{user_id}")
+def get_features(user_id: str):
+    """Return the current Redis feature snapshot for a user."""
+    key = f"features:{user_id}"
+    data = redis_client.hgetall(key)
+    if not data:
+        raise HTTPException(status_code=404, detail=f"No features found for user '{user_id}'")
+    return {"user_id": user_id, "features": data}
+
+
+@app.get("/health")
+def health():
+    status: dict = {"api": "ok", "kafka": "unknown", "redis": "unknown"}
+    try:
+        redis_client.ping()
+        status["redis"] = "ok"
+    except Exception:
+        status["redis"] = "error"
+    p = ensure_producer()
+    status["kafka"] = "ok" if p else "error"
+    return status
+
+
+@app.get("/")
+def root():
+    return {
+        "service": "Fraud Detection API — System 1",
+        "docs": "/docs",
+        "health": "/health",
+    }
+

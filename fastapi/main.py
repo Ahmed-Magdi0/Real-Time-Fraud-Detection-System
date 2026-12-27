@@ -16,7 +16,7 @@ from datetime import datetime
 import redis
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
 
@@ -121,6 +121,11 @@ class Transaction(BaseModel):
     merchant_id: str   = Field(..., example="merchant_007")
     card_type:   str   = Field("credit", example="credit")
 
+    @field_validator("country")
+    @classmethod
+    def upper_country(cls, value: str) -> str:
+        return value.strip().upper()
+
 class ScoreResponse(BaseModel):
     transaction_id: str
     user_id:        str
@@ -134,6 +139,8 @@ class ScoreResponse(BaseModel):
 HIGH_RISK_COUNTRIES = {"NG", "RU", "KP", "IR"}
 MAX_VELOCITY_5MIN   = 5_000.0   # USD
 MAX_TX_COUNT_1HR    = 20
+REVIEW_SCORE        = 40
+REJECT_SCORE        = 70
 
 def score_transaction(tx: Transaction, features: dict) -> tuple[int, list[str]]:
     """
@@ -144,7 +151,7 @@ def score_transaction(tx: Transaction, features: dict) -> tuple[int, list[str]]:
     flags: list[str] = []
 
     # ── Rule 1: high-risk country ──────────────────────────────────────────
-    if tx.country.upper() in HIGH_RISK_COUNTRIES:
+    if tx.country in HIGH_RISK_COUNTRIES:
         score += 30
         flags.append(f"HIGH_RISK_COUNTRY:{tx.country}")
 
@@ -172,13 +179,17 @@ def score_transaction(tx: Transaction, features: dict) -> tuple[int, list[str]]:
         score += 10
         flags.append(f"AMOUNT_SPIKE:{tx.amount:.0f}>{avg_amount * 5:.0f}")
 
+    # A high-risk country always gets a manual look, even with nothing else flagged
+    if tx.country in HIGH_RISK_COUNTRIES:
+        score = max(score, REVIEW_SCORE)
+
     return min(score, 100), flags
 
 
 def decide(score: int) -> str:
-    if score >= 70:
+    if score >= REJECT_SCORE:
         return "REJECT"
-    if score >= 40:
+    if score >= REVIEW_SCORE:
         return "REVIEW"
     return "APPROVE"
 

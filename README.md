@@ -1,5 +1,7 @@
 # Real-time fraud detection
 
+[![CI](https://github.com/Ahmed-Magdi0/Real-Time-Fraud-Detection-System/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmed-Magdi0/Real-Time-Fraud-Detection-System/actions/workflows/ci.yml)
+
 An API that scores card transactions as they arrive and answers `APPROVE`, `REVIEW` or `REJECT`. It is built with FastAPI, Kafka, Spark Structured Streaming and Redis, and runs on one machine with Docker Compose.
 
 ## How it works
@@ -118,6 +120,8 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
+CI also starts the full stack with Docker Compose and runs `scripts/check_stack.py`. The script sends three $2,000 transactions, waits for Spark to turn them into features, then checks that a fourth from a high-risk country is rejected.
+
 ## Repository layout
 
 ```
@@ -125,6 +129,7 @@ pytest
 ├── fastapi/                    scoring API
 ├── spark-app/                  streaming job
 ├── notebooks/                  exploration and charts
+├── scripts/                    end-to-end check
 ├── tests/
 ├── docker-compose.yml
 └── simulate_transactions.py    test traffic

@@ -35,7 +35,7 @@ jobs:
       - name: Send transactions through it
         run: |
           pip install requests
-          python scripts/smoke_test.py
+          python scripts/check_stack.py
       - name: Simulate traffic
         run: python simulate_transactions.py --rate 20 --count 200 | tail -3
       - name: Logs

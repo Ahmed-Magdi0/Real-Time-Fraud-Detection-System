@@ -1,179 +1,131 @@
-# Real-Time Fraud Detection System
+# Real-time fraud detection
 
-A fraud detection pipeline built with Kafka, Spark Structured Streaming, Redis, and FastAPI. Everything runs locally with Docker Compose.
+An API that scores card transactions as they arrive and answers `APPROVE`, `REVIEW` or `REJECT`. It is built with FastAPI, Kafka, Spark Structured Streaming and Redis, and runs on one machine with Docker Compose.
 
-Scoring and feature computation are kept separate. FastAPI makes the decision, aiming for under 15 ms, while Spark keeps the feature store fresh in the background.
+## How it works
 
-```
-Transaction arrives at FastAPI
-    │
-    ├─► Queued to Kafka (audit trail)
-    │
-    ├─► Redis lookup, adding up the user's per-minute totals:
-    │     velocity_5min, tx_count, avg_amount, last_country
-    │
-    └─► Rules engine → APPROVE / REVIEW / REJECT  (~5–15 ms total)
-
-
-Meanwhile, in the background:
-    Spark reads the same Kafka topic → totals each user's minute → writes back to Redis every ~5s
+```mermaid
+flowchart LR
+    client([Transaction]) --> api[FastAPI]
+    api --> decision([Decision])
+    api -- publish --> kafka[(Kafka)]
+    kafka --> spark[Spark]
+    spark -- per-minute totals --> redis[(Redis)]
+    redis -- recent activity --> api
 ```
 
-Spark is never in the scoring path, so features trail the live stream by a few seconds. If Kafka is down the API still scores; it logs the transactions it couldn't publish.
+FastAPI publishes each transaction to Kafka, reads the user's recent activity from Redis, and applies the rules. Spark reads the same Kafka topic and updates Redis every 5 seconds.
 
----
+Spark is never part of the request, so a slow batch doesn't delay a decision. The cost is that features trail live traffic by a few seconds. If Kafka is down, the API keeps scoring and logs each transaction it couldn't publish.
 
-## Stack
-
-- **FastAPI** — scoring API (System 1)
-- **Apache Kafka** — event log for all incoming transactions
-- **Apache Spark Structured Streaming** — per-minute totals for each user (System 2)
-- **Redis** — feature store, one small key per user per minute
-- **Docker Compose** — everything runs on-prem, single machine
-
----
-
-## Project Structure
-
-```
-.
-├── docker-compose.yml
-├── fastapi/
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   └── main.py                  ← scoring path
-├── spark-app/
-│   ├── job.py                   ← Spark streaming job
-│   └── requirements.txt
-├── notebooks/
-│   └── fraud_exploration.ipynb
-├── tests/
-├── requirements-dev.txt
-└── simulate_transactions.py     ← sends fake traffic for testing
-```
-
----
-
-## Getting Started
+## Quick start
 
 ```bash
-# bring everything up
-docker compose up -d
-
-# the first start takes a few minutes (images and Spark packages), then check
+docker compose up -d --build
 curl http://localhost:8000/health
+```
 
-# score a transaction
+The first start takes a few minutes while Docker pulls the images and Spark downloads its Kafka package. Once `/health` shows `ok` for all three services, score a transaction:
+
+```bash
 curl -X POST http://localhost:8000/score \
   -H "Content-Type: application/json" \
   -d '{
-    "user_id":     "user_0001",
-    "amount":      250,
-    "currency":    "USD",
-    "country":     "EG",
+    "user_id": "user_0001",
+    "amount": 250,
+    "currency": "USD",
+    "country": "EG",
     "merchant_id": "merchant_001",
-    "card_type":   "credit"
+    "card_type": "credit"
   }'
+```
 
-# run the load simulator (200 transactions at 10/s)
+To send 200 transactions at 10 per second:
+
+```bash
 pip install requests
 python simulate_transactions.py --rate 10 --count 200
 ```
 
-After pulling changes, start it with `docker compose up -d --build` so the API image gets the current requirements.
+| Service         | Address                    |
+|-----------------|----------------------------|
+| API docs        | http://localhost:8000/docs |
+| Kafka UI        | http://localhost:8090      |
+| Spark master UI | http://localhost:8085      |
+| Jupyter Lab     | http://localhost:8888      |
 
-### Tests
+## Rules
 
-They need Python 3.11 and Java, but no running containers.
+Each rule that fires adds points, and the total decides the outcome.
+
+| Rule              | Points | Fires when                                              |
+|-------------------|-------:|---------------------------------------------------------|
+| High-risk country |     30 | Country is NG, RU, KP or IR                             |
+| Velocity          |     25 | Spend in the last 5 minutes, with this one, tops $5,000 |
+| Country mismatch  |     20 | Country differs from the user's last one                |
+| Transaction count |     15 | The user already made 20 or more in the last hour       |
+| Amount spike      |     10 | Amount is over 5 times the user's hourly average        |
+
+| Score     | Decision  |
+|-----------|-----------|
+| 70 to 100 | `REJECT`  |
+| 40 to 69  | `REVIEW`  |
+| 0 to 39   | `APPROVE` |
+
+A high-risk country always scores at least 40, so it goes to review even when no other rule fires.
+
+## API
+
+| Endpoint                  | Returns                                                |
+|---------------------------|--------------------------------------------------------|
+| `POST /score`             | Score, decision and the rules that fired               |
+| `GET /features/{user_id}` | The features the rules would use for that user now     |
+| `GET /health`             | Whether the API can reach Kafka and Redis              |
+
+A response from `/score`:
+
+```json
+{
+  "transaction_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "user_id": "user_0042",
+  "score": 10,
+  "decision": "APPROVE",
+  "flags": ["AMOUNT_SPIKE:350>70"],
+  "latency_ms": 4.21,
+  "timestamp": "2026-01-15T12:34:56.120482Z"
+}
+```
+
+## Features
+
+Spark writes one Redis key per user per minute, `bucket:{user_id}:{minute}`, holding that minute's spend, transaction count and last country. The API adds up the buckets it needs when a request comes in:
+
+| Feature         | Window    |
+|-----------------|-----------|
+| `velocity_5min` | 5 minutes |
+| `tx_count`      | 1 hour    |
+| `avg_amount`    | 1 hour    |
+| `last_country`  | 1 hour    |
+
+Adding them up at request time keeps the windows moving even when a user goes quiet. They are accurate to the minute, so a 5-minute window can include up to 59 extra seconds.
+
+## Tests
+
+The tests need Python 3.11 and Java, but no running containers.
 
 ```bash
 pip install -r requirements-dev.txt
 pytest
 ```
 
----
+## Repository layout
 
-## Service Ports
-
-| Service         | Port  |
-|-----------------|-------|
-| FastAPI docs    | 8000  |
-| Kafka UI        | 8090  |
-| Spark Master UI | 8085  |
-| Jupyter Lab     | 8888  |
-
----
-
-## API
-
-### `POST /score`
-
-```json
-{
-  "user_id":     "user_0042",
-  "amount":      350.00,
-  "currency":    "USD",
-  "country":     "EG",
-  "merchant_id": "merchant_007",
-  "card_type":   "credit"
-}
 ```
-
-Response:
-
-```json
-{
-  "transaction_id": "3fa85f64-...",
-  "user_id":        "user_0042",
-  "score":          10,
-  "decision":       "APPROVE",
-  "flags":          ["AMOUNT_SPIKE:350>70"],
-  "latency_ms":     4.21,
-  "timestamp":      "2024-01-15T12:34:56Z"
-}
+.
+├── fastapi/                    scoring API
+├── spark-app/                  streaming job
+├── notebooks/                  exploration and charts
+├── tests/
+├── docker-compose.yml
+└── simulate_transactions.py    test traffic
 ```
-
-### `GET /features/{user_id}`
-
-Returns the features the rules engine would use for that user right now.
-
-### `GET /health`
-
-Checks that the API can reach Kafka and Redis.
-
----
-
-## Rules Engine
-
-Each triggered rule adds points, and the total decides the outcome.
-
-| Rule               | Points | Condition                               |
-|--------------------|--------|-----------------------------------------|
-| High-risk country  | +30    | Country in {NG, RU, KP, IR}            |
-| Country mismatch   | +20    | Current country ≠ last seen country     |
-| Velocity spike     | +25    | 5-min spend > $5,000                    |
-| High TX count      | +15    | More than 20 transactions in last hour  |
-| Amount spike       | +10    | Amount > 5× user's average             |
-
-- Score ≥ 70 → **REJECT**
-- Score ≥ 40 → **REVIEW**
-- Score < 40 → **APPROVE**
-
-A high-risk country always scores at least 40, so it goes to review even when no other rule fires.
-
----
-
-## What Spark Computes (System 2)
-
-Spark reads the `transactions` topic and writes one key per user per minute, `bucket:{user_id}:{minute}`, refreshed roughly every 5 seconds. `minute` is the Unix time divided by 60, and keys expire after two hours. Each one holds that minute's spend, transaction count and last country.
-
-The API reads the last hour of buckets and adds them up:
-
-| Field            | Window | What it tracks                    |
-|------------------|--------|-----------------------------------|
-| `velocity_5min`  | 5 min  | Total spend                       |
-| `tx_count`       | 1 hr   | Transaction count                 |
-| `avg_amount`     | 1 hr   | Average transaction size          |
-| `last_country`   | 1 hr   | Most recent country seen          |
-
-Windows are accurate to the minute: a 5-minute window can include up to 59 extra seconds.

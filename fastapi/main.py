@@ -7,7 +7,10 @@ import os
 import json
 import uuid
 import time
+import socket
 import logging
+import threading
+from contextlib import asynccontextmanager
 from datetime import datetime
 
 import redis
@@ -28,7 +31,10 @@ REDIS_PORT    = int(os.getenv("REDIS_PORT", 6379))
 KAFKA_TOPIC   = "transactions"
 
 # ─── Clients ──────────────────────────────────────────────────────────────────
-redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+redis_client = redis.Redis(
+    host=REDIS_HOST, port=REDIS_PORT, decode_responses=True,
+    socket_connect_timeout=0.5, socket_timeout=0.5,
+)
 
 def get_kafka_producer() -> KafkaProducer:
     return KafkaProducer(
@@ -37,25 +43,66 @@ def get_kafka_producer() -> KafkaProducer:
         acks="all",           # durable write – wait for leader ack
         retries=3,
         request_timeout_ms=5_000,
+        delivery_timeout_ms=15_000,
+        max_block_ms=200,     # send() runs inside the request, don't let it wait
     )
 
 producer: KafkaProducer | None = None
+stopping = threading.Event()
 
-def ensure_producer():
+def connect_producer():
+    """Runs in a background thread so requests never wait for Kafka to come up."""
     global producer
-    if producer is None:
+    while not stopping.is_set():
         try:
-            producer = get_kafka_producer()
-            log.info("Kafka producer connected to %s", KAFKA_BROKER)
+            p = get_kafka_producer()
         except KafkaError as exc:
             log.warning("Kafka not ready yet: %s", exc)
-    return producer
+            stopping.wait(2)
+            continue
+        producer = p
+        log.info("Kafka producer connected to %s", KAFKA_BROKER)
+        return
+
+def publish(payload: dict):
+    tx_id = payload["transaction_id"]
+    if producer is None:
+        log.error("Kafka unavailable, tx=%s not published", tx_id)
+        return
+    try:
+        future = producer.send(KAFKA_TOPIC, value=payload)
+    except KafkaError as exc:
+        log.error("Kafka send failed, tx=%s: %s", tx_id, exc)
+        return
+    future.add_errback(lambda exc: log.error("Kafka delivery failed, tx=%s: %s", tx_id, exc))
+
+def kafka_reachable() -> bool:
+    if producer is None:
+        return False
+    host, port = KAFKA_BROKER.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), timeout=1).close()
+        return True
+    except OSError:
+        return False
 
 # ─── App ──────────────────────────────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    threading.Thread(target=connect_producer, daemon=True).start()
+    yield
+    stopping.set()
+    if producer:
+        try:
+            producer.close(timeout=5)
+        except KafkaError as exc:
+            log.error("Unsent transactions dropped on shutdown: %s", exc)
+
 app = FastAPI(
     title="Fraud Detection API",
     description="Real-time transaction scoring — System 1 (FastAPI + Redis + Kafka)",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -168,14 +215,7 @@ def score(tx: Transaction):
 
     # ── Step 1: publish to Kafka (durable record / audit log) ─────────────
     payload = {**tx.model_dump(), "transaction_id": tx_id, "timestamp": ts}
-    p = ensure_producer()
-    if p:
-        try:
-            p.send(KAFKA_TOPIC, value=payload)
-        except KafkaError as exc:
-            log.warning("Kafka send failed: %s", exc)
-    else:
-        log.warning("Kafka unavailable — skipping durable write for %s", tx_id)
+    publish(payload)
 
     # ── Step 2: read pre-computed features from Redis (1-2 ms) ────────────
     try:
@@ -220,8 +260,7 @@ def health():
         status["redis"] = "ok"
     except Exception:
         status["redis"] = "error"
-    p = ensure_producer()
-    status["kafka"] = "ok" if p else "error"
+    status["kafka"] = "ok" if kafka_reachable() else "error"
     return status
 
 

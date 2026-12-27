@@ -108,19 +108,19 @@ def score_transaction(tx: Transaction, features: dict) -> tuple[int, list[str]]:
         flags.append(f"COUNTRY_MISMATCH:{last_country}->{tx.country}")
 
     # ── Rule 3: velocity — 5-min spend ────────────────────────────────────
-    v5 = float(features.get("velocity_5min", 0))
+    v5 = features.get("velocity_5min", 0)
     if v5 + tx.amount > MAX_VELOCITY_5MIN:
         score += 25
         flags.append(f"VELOCITY_5MIN:{v5 + tx.amount:.0f}>{MAX_VELOCITY_5MIN}")
 
     # ── Rule 4: transaction count in last hour ─────────────────────────────
-    tx_count = int(features.get("tx_count", 0))
+    tx_count = features.get("tx_count", 0)
     if tx_count >= MAX_TX_COUNT_1HR:
         score += 15
         flags.append(f"TX_COUNT_1HR:{tx_count}>={MAX_TX_COUNT_1HR}")
 
     # ── Rule 5: large amount vs personal average ───────────────────────────
-    avg_amount = float(features.get("avg_amount", 0))
+    avg_amount = features.get("avg_amount", 0)
     if avg_amount > 0 and tx.amount > avg_amount * 5:
         score += 10
         flags.append(f"AMOUNT_SPIKE:{tx.amount:.0f}>{avg_amount * 5:.0f}")
@@ -134,6 +134,29 @@ def decide(score: int) -> str:
     if score >= 40:
         return "REVIEW"
     return "APPROVE"
+
+# ─── Features ─────────────────────────────────────────────────────────────────
+def load_features(user_id: str) -> dict:
+    """
+    Add up the per-minute buckets Spark keeps in Redis.
+    The current minute is still filling, so one extra bucket is read to cover
+    the full 5 minutes / 1 hour.
+    """
+    minute = int(time.time() // 60)
+    keys = [f"bucket:{user_id}:{minute - i}" for i in range(61)]
+    # (minutes ago, bucket), newest first
+    buckets = [(i, json.loads(raw)) for i, raw in enumerate(redis_client.mget(keys)) if raw]
+    if not buckets:
+        return {}
+
+    spend    = sum(b["spend"] for _, b in buckets)
+    tx_count = sum(b["tx_count"] for _, b in buckets)
+    return {
+        "velocity_5min": round(sum(b["spend"] for i, b in buckets if i <= 5), 2),
+        "tx_count":      tx_count,
+        "avg_amount":    round(spend / tx_count, 2),
+        "last_country":  buckets[0][1]["last_country"],
+    }
 
 # ─── Endpoints ────────────────────────────────────────────────────────────────
 @app.post("/score", response_model=ScoreResponse)
@@ -155,9 +178,8 @@ def score(tx: Transaction):
         log.warning("Kafka unavailable — skipping durable write for %s", tx_id)
 
     # ── Step 2: read pre-computed features from Redis (1-2 ms) ────────────
-    feature_key = f"features:{tx.user_id}"
     try:
-        features = redis_client.hgetall(feature_key)
+        features = load_features(tx.user_id)
     except Exception as exc:
         log.warning("Redis read failed: %s", exc)
         features = {}
@@ -183,9 +205,8 @@ def score(tx: Transaction):
 
 @app.get("/features/{user_id}")
 def get_features(user_id: str):
-    """Return the current Redis feature snapshot for a user."""
-    key = f"features:{user_id}"
-    data = redis_client.hgetall(key)
+    """Return the features the rules engine would use for this user right now."""
+    data = load_features(user_id)
     if not data:
         raise HTTPException(status_code=404, detail=f"No features found for user '{user_id}'")
     return {"user_id": user_id, "features": data}

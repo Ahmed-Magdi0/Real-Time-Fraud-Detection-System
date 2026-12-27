@@ -24,7 +24,25 @@ services:
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "kafka1:29092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
     restart: always
+
+  # Spark fails on startup if the topic doesn't exist yet
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka-init
+    depends_on:
+      kafka1:
+        condition: service_healthy
+    command: >
+      kafka-topics --bootstrap-server kafka1:29092
+      --create --if-not-exists --topic transactions
+      --partitions 3 --replication-factor 1
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -64,6 +82,8 @@ services:
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     depends_on:
       - spark-master
+    volumes:
+      - spark-checkpoints:/checkpoints
     restart: always
 
   spark-app:
@@ -71,14 +91,18 @@ services:
     container_name: spark-app
     user: root
     depends_on:
-      - kafka1
-      - redis
-      - spark-master
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+      spark-worker:
+        condition: service_started
     volumes:
       - ./spark-app:/app
+      - spark-checkpoints:/checkpoints
     working_dir: /app
     command: >
-      bash -c "pip install redis --quiet &&
+      bash -c "pip install -r requirements.txt --quiet &&
       /opt/spark/bin/spark-submit
       --master spark://spark-master:7077
       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
@@ -87,6 +111,7 @@ services:
       - KAFKA_BROKER=kafka1:29092
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - CHECKPOINT_DIR=file:///checkpoints
     restart: on-failure
 
   fastapi:
@@ -118,3 +143,7 @@ services:
       - spark-master
       - kafka1
     restart: always
+
+# The driver and the worker both write to the checkpoint, so they share it
+volumes:
+  spark-checkpoints:
